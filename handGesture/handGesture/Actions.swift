@@ -45,9 +45,13 @@ func moveMouse(to point: CGPoint, dragging: Bool) {
             mouseCursorPosition: point, mouseButton: .left)?.post(tap: .cghidEventTap)
 }
 
-func mouseButton(down: Bool, at point: CGPoint) {
-    CGEvent(mouseEventSource: nil, mouseType: down ? .leftMouseDown : .leftMouseUp,
-            mouseCursorPosition: point, mouseButton: .left)?.post(tap: .cghidEventTap)
+// clickCount tells apps which click this is: 1 = single, 2 = double, 3 = triple.
+// macOS doesn't work this out from timing for synthetic events, so we set it ourselves.
+func mouseButton(down: Bool, at point: CGPoint, clickCount: Int = 1) {
+    guard let event = CGEvent(mouseEventSource: nil, mouseType: down ? .leftMouseDown : .leftMouseUp,
+                              mouseCursorPosition: point, mouseButton: .left) else { return }
+    event.setIntegerValueField(.mouseEventClickState, value: Int64(clickCount))
+    event.post(tap: .cghidEventTap)
 }
 
 func scroll(_ pixels: Int32) {

@@ -152,6 +152,11 @@ final class GestureEngine: ObservableObject {
     private var pressPoint: CGPoint?
     private var dragging = false
 
+    // Double and triple click: a new press soon after the last one, in about the same spot
+    private var lastClickTime = Date.distantPast
+    private var lastClickPoint: CGPoint?
+    private var clickCount = 1
+
     // Scrolling (right hand, two fingers)
     private var lastScroll: CGPoint?
     private var lastScrollTime = Date.distantPast
@@ -348,16 +353,28 @@ final class GestureEngine: ObservableObject {
         if pinchHeld {
             if !mouseDown {
                 // Press exactly where the cursor was before the fingers started closing
-                let p = cursor ?? smoothed
-                mouseButton(down: true, at: p)
+                var p = cursor ?? smoothed
+                // Uses the double-click speed from System Settings
+                if let last = lastClickPoint,
+                   now.timeIntervalSince(lastClickTime) < NSEvent.doubleClickInterval,
+                   dist(p, last) < 15 {
+                    clickCount = min(clickCount + 1, 3)
+                    p = last   // snap to the first click so the clicks line up exactly
+                } else {
+                    clickCount = 1
+                }
+                mouseButton(down: true, at: p, clickCount: clickCount)
                 mouseDown = true
                 pressPoint = p
                 dragging = false
-                status = "Click"
+                lastClickTime = now
+                lastClickPoint = p
+                status = ["Click", "Double click", "Triple click"][clickCount - 1]
             }
             // Stay put for a click; only start dragging after a clear move
             if !dragging, let pp = pressPoint, dist(smoothed, pp) > 25 {
                 dragging = true
+                lastClickPoint = nil   // a drag never starts a double click
                 status = "Drag"
             }
             out = dragging ? smoothed : (pressPoint ?? smoothed)
@@ -379,7 +396,7 @@ final class GestureEngine: ObservableObject {
 
     private func releaseMouse() {
         guard mouseDown else { return }
-        mouseButton(down: false, at: cursor ?? lastPosted ?? .zero)
+        mouseButton(down: false, at: cursor ?? lastPosted ?? .zero, clickCount: clickCount)
         mouseDown = false
         pressPoint = nil
         dragging = false
