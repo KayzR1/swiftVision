@@ -27,6 +27,7 @@ struct MenuPanel: View {
     @AppStorage("headScroll") private var headScroll = false
     @AppStorage("lookAwayPause") private var lookAwayPause = false
     @AppStorage("walkAwayLock") private var walkAwayLock = false
+    @AppStorage("pauseOnBattery") private var pauseOnBattery = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -48,9 +49,14 @@ struct MenuPanel: View {
             }
 
             Toggle("Gestures On", isOn: Binding(
-                get: { camera.isRunning },
+                get: { camera.wantsOn },
                 set: { $0 ? camera.start() : camera.stop() }
             ))
+            if let reason = camera.pauseReason {
+                Text(reason)
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+            }
 
             Toggle("Face Lock (only my hands)", isOn: Binding(
                 get: { camera.faceLockOn },
@@ -77,6 +83,12 @@ struct MenuPanel: View {
 
             Divider()
 
+            Text("Battery").font(.headline)
+            Toggle("Pause gestures on battery power", isOn: $pauseOnBattery)
+                .onChange(of: pauseOnBattery) { _, _ in camera.checkPower() }
+
+            Divider()
+
             Toggle("Launch at Login", isOn: Binding(
                 get: { launchAtLogin },
                 set: { on in
@@ -94,5 +106,7 @@ struct MenuPanel: View {
                 .keyboardShortcut("q")
         }
         .padding()
+        .onAppear { camera.previewVisible = true }
+        .onDisappear { camera.previewVisible = false }
     }
 }

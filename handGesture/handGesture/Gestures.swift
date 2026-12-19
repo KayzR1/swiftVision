@@ -88,6 +88,7 @@ final class GestureEngine: ObservableObject {
 
     // Scrolling (right hand, two fingers)
     private var lastScroll: CGPoint?
+    private var lastScrollTime = Date.distantPast
 
     // Swipes
     private var history: [String: [(t: Date, x: CGFloat, y: CGFloat)]] = [:]
@@ -138,7 +139,7 @@ final class GestureEngine: ObservableObject {
             holdPose[side] = nil
             history[side] = nil
             knobAngle[side] = nil
-            lastScroll = side == "Right" ? nil : lastScroll
+            if side == "Right" { lastScroll = nil }
         }
 
         // While pinching (and briefly after), block swipes and fists
@@ -170,7 +171,7 @@ final class GestureEngine: ObservableObject {
             }
             handleFist(hand, side: side, pose: pose, now: now)
             handleThumbs(side: side, pose: pose, now: now)
-            if side == "Left" && !bothL { handleDesktops(side: side, pose: pose, now: now) }
+            if side == "Left" && !bothL { handleDesktops(hand, side: side, pose: pose, now: now) }
             if side == "Right" { handleScroll(hand, pose: pose) }
             handleSwipe(hand, side: side, pose: pose, now: now)
         }
@@ -239,16 +240,20 @@ final class GestureEngine: ObservableObject {
         }
         if pointing { lastPointTime = now }
 
-        // The middle 60% of the camera view covers the whole screen (mirrored, like a selfie)
+        // The middle 80% of the camera view covers the whole screen (mirrored, like a selfie).
+        // Bigger area = calmer cursor. Try 0.05 / 0.9 for even calmer.
         let screen = CGDisplayBounds(CGMainDisplayID())
-        let nx = min(max(((1 - knuckle.x) - 0.2) / 0.6, 0), 1)
-        let ny = min(max((knuckle.y - 0.2) / 0.6, 0), 1)
+        let nx = min(max(((1 - knuckle.x) - 0.1) / 0.8, 0), 1)
+        let ny = min(max((knuckle.y - 0.1) / 0.8, 0), 1)
         let target = CGPoint(x: screen.minX + nx * screen.width, y: screen.minY + ny * screen.height)
 
-        // Smooth out jitter: move part of the way toward the target each frame
         let smoothed: CGPoint
         if let c = cursor {
-            smoothed = CGPoint(x: c.x + (target.x - c.x) * 0.35, y: c.y + (target.y - c.y) * 0.35)
+            // Small, slow movements get heavy smoothing (precise aiming).
+            // Big, fast movements get light smoothing (no lag crossing the screen).
+            let gap = dist(target, c)
+            let follow = min(max(gap / 400, 0.08), 0.5)
+            smoothed = CGPoint(x: c.x + (target.x - c.x) * follow, y: c.y + (target.y - c.y) * follow)
         } else {
             smoothed = target
         }
@@ -259,7 +264,8 @@ final class GestureEngine: ObservableObject {
             mouseDown = true
             status = "Click"
         }
-        if lastPosted == nil || dist(smoothed, lastPosted!) > 1 {
+        // Ignore tiny jitter under 3 pixels
+        if lastPosted == nil || dist(smoothed, lastPosted!) > 3 {
             moveMouse(to: smoothed, dragging: mouseDown)
             lastPosted = smoothed
         }
@@ -372,7 +378,7 @@ final class GestureEngine: ObservableObject {
 
     // MARK: - Desktops: left hand holds up 1-4 fingers
 
-    private func handleDesktops(side: String, pose: String, now: Date) {
+    private func handleDesktops(_ hand: HandInfo, side: String, pose: String, now: Date) {
         let number: Int?
         switch pose {
         case "point", "L": number = 1
@@ -381,7 +387,11 @@ final class GestureEngine: ObservableObject {
         case "four": number = 4
         default: number = nil
         }
-        guard let number, !cmdHeld, heldStill(side, for: 1.0, now: now) else { return }
+        guard let number, !cmdHeld,
+              now.timeIntervalSince(lastScrollTime) > 2,   // not right after scrolling
+              let palm = hand.joints[.middleMCP],
+              palm.x > 0.5,                                // on your left side of the frame (flip to < if it never fires)
+              heldStill(side, for: 1.0, now: now) else { return }
         tap(KEY_DIGITS[number - 1], flags: .maskControl)   // Ctrl+1...4
         holdFired[side] = true
         status = "Desktop \(number)"
@@ -409,7 +419,8 @@ final class GestureEngine: ObservableObject {
         let dy = palm.y - last.y
         let dx = palm.x - last.x
         guard abs(dy) > 0.004, abs(dy) > abs(dx) else { return }
-        scroll(Int32(-dy * 3000))   // flip the minus sign if it scrolls the wrong way
+        scroll(Int32(dy * 3000))   // inverted; lower 3000 to scroll slower
+        lastScrollTime = Date()
         status = "Scroll"
     }
 

@@ -1,4 +1,6 @@
 import AppKit
+import CoreAudio
+import AudioToolbox
 
 // Media and brightness key codes
 let NX_PLAY: Int32 = 16, NX_NEXT: Int32 = 17, NX_PREVIOUS: Int32 = 18
@@ -59,7 +61,60 @@ func lockScreen() {
     tap(KEY_Q, flags: [.maskCommand, .maskControl])   // Ctrl+Cmd+Q
 }
 
-// MARK: - AppleScript (volume, mute, music)
+// MARK: - Volume (directly through CoreAudio, no extra processes)
+
+private func outputDevice() -> AudioDeviceID? {
+    var device = AudioDeviceID(0)
+    var size = UInt32(MemoryLayout<AudioDeviceID>.size)
+    var address = AudioObjectPropertyAddress(
+        mSelector: kAudioHardwarePropertyDefaultOutputDevice,
+        mScope: kAudioObjectPropertyScopeGlobal,
+        mElement: kAudioObjectPropertyElementMain)
+    let status = AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject),
+                                            &address, 0, nil, &size, &device)
+    return status == noErr ? device : nil
+}
+
+private var volumeAddress = AudioObjectPropertyAddress(
+    mSelector: kAudioHardwareServiceDeviceProperty_VirtualMainVolume,
+    mScope: kAudioDevicePropertyScopeOutput,
+    mElement: kAudioObjectPropertyElementMain)
+
+private var muteAddress = AudioObjectPropertyAddress(
+    mSelector: kAudioDevicePropertyMute,
+    mScope: kAudioDevicePropertyScopeOutput,
+    mElement: kAudioObjectPropertyElementMain)
+
+func getVolume() -> Int {
+    if let device = outputDevice() {
+        var volume = Float32(0)
+        var size = UInt32(MemoryLayout<Float32>.size)
+        if AudioObjectGetPropertyData(device, &volumeAddress, 0, nil, &size, &volume) == noErr {
+            return Int(volume * 100)
+        }
+    }
+    return Int(runAppleScript("output volume of (get volume settings)")) ?? 50   // fallback
+}
+
+func setVolume(_ level: Int) {
+    if let device = outputDevice() {
+        var volume = Float32(max(0, min(100, level))) / 100
+        let size = UInt32(MemoryLayout<Float32>.size)
+        if AudioObjectSetPropertyData(device, &volumeAddress, 0, nil, size, &volume) == noErr { return }
+    }
+    runAppleScript("set volume output volume \(level)", wait: false)   // fallback
+}
+
+func setMuted(_ muted: Bool) {
+    if let device = outputDevice() {
+        var value: UInt32 = muted ? 1 : 0
+        let size = UInt32(MemoryLayout<UInt32>.size)
+        if AudioObjectSetPropertyData(device, &muteAddress, 0, nil, size, &value) == noErr { return }
+    }
+    runAppleScript("set volume output muted \(muted)", wait: false)   // fallback
+}
+
+// MARK: - AppleScript (music control, and fallback for volume)
 
 @discardableResult
 func runAppleScript(_ source: String, wait: Bool = true) -> String {
@@ -69,22 +124,10 @@ func runAppleScript(_ source: String, wait: Bool = true) -> String {
     let pipe = Pipe()
     if wait { process.standardOutput = pipe }
     do { try process.run() } catch { return "" }
-    guard wait else { return "" }   // fire and forget, so the camera never stutters
+    guard wait else { return "" }
     process.waitUntilExit()
     let data = pipe.fileHandleForReading.readDataToEndOfFile()
     return String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-}
-
-func getVolume() -> Int {
-    Int(runAppleScript("output volume of (get volume settings)")) ?? 50
-}
-
-func setVolume(_ level: Int) {
-    runAppleScript("set volume output volume \(level)", wait: false)
-}
-
-func setMuted(_ muted: Bool) {
-    runAppleScript("set volume output muted \(muted)", wait: false)
 }
 
 private let musicApps = [("com.spotify.client", "Spotify"), ("com.apple.Music", "Music")]

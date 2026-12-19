@@ -8,6 +8,7 @@ final class HeadTracker {
     var onStatus: ((String) -> Void)?
 
     private let faceRequest = VNDetectFaceRectanglesRequest()
+    private var lastRun = Date.distantPast
     private var lastFaceSeen = Date()
     private var lockedWhileAway = false
     private var awaySince: Date?
@@ -25,6 +26,11 @@ final class HeadTracker {
             pitchBaseline = nil
             return
         }
+
+        // Walk-away and look-away only need about 3 checks per second.
+        // Head-tilt scrolling needs every frame to feel smooth.
+        if !headScroll && now.timeIntervalSince(lastRun) < 0.3 { return }
+        lastRun = now
 
         try? handler.perform([faceRequest])
         // The biggest face is the person closest to the screen

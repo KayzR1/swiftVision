@@ -12,7 +12,10 @@ final class FaceLock {
     private let timeout: TimeInterval = 3.0
     private let samplesNeeded = 15
 
-    var enabled = false
+    // Off by default. Your choice is remembered between launches.
+    var enabled = false {
+        didSet { UserDefaults.standard.set(enabled, forKey: "faceLock") }
+    }
     var onStatus: ((String) -> Void)?
     var onEnrolled: (() -> Void)?
 
@@ -43,7 +46,8 @@ final class FaceLock {
     init() {
         loadModel()
         loadEnrollment()
-        enabled = !enrolled.isEmpty
+        // Only on if you turned it on last time (and a face is enrolled)
+        enabled = UserDefaults.standard.bool(forKey: "faceLock") && !enrolled.isEmpty
     }
 
     func startEnrolling() {
@@ -130,7 +134,7 @@ final class FaceLock {
         if count >= samplesNeeded {
             enrolled = enrolling ?? []
             enrolling = nil
-            enabled = true
+            enabled = true   // you just enrolled, so switch it on
             save()
             report("Face saved")
             onEnrolled?()
