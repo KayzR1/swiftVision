@@ -24,6 +24,7 @@ final class Camera: NSObject, ObservableObject {
 
     let engine = GestureEngine()
     private let faceLock = FaceLock()
+    private let head = HeadTracker()
     private var configured = false
 
     private let handRequest: VNDetectHumanHandPoseRequest = {
@@ -48,6 +49,9 @@ final class Camera: NSObject, ObservableObject {
                 self?.hasEnrollment = true
                 self?.faceLockOn = true
             }
+        }
+        head.onStatus = { [weak self] text in
+            DispatchQueue.main.async { self?.engine.status = text }
         }
         start()
     }
@@ -110,14 +114,18 @@ extension Camera: AVCaptureVideoDataOutputSampleBufferDelegate {
     nonisolated func captureOutput(_ output: AVCaptureOutput,
                                    didOutput sampleBuffer: CMSampleBuffer,
                                    from connection: AVCaptureConnection) {
+        let now = Date()
         let lockActive = faceLock.isActive || faceLock.isEnrolling
         let handler = VNImageRequestHandler(cmSampleBuffer: sampleBuffer, orientation: .up)
         try? handler.perform(lockActive ? [handRequest, faceLock.bodyRequest] : [handRequest])
 
+        // Head features (walk-away lock, look-away pause, head-tilt scroll)
+        head.update(handler: handler, now: now)
+
         // Face lock decides whose hands count. nil = face lock off, every hand counts.
         var myWrists: [CGPoint]? = nil
         if lockActive, let pixels = CMSampleBufferGetImageBuffer(sampleBuffer) {
-            myWrists = faceLock.update(pixelBuffer: pixels, handler: handler, now: Date())
+            myWrists = faceLock.update(pixelBuffer: pixels, handler: handler, now: now)
         }
         let wristMatch = faceLock.wristMatch
 

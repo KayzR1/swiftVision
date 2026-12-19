@@ -1,15 +1,16 @@
 import Foundation
 import Vision
 import Combine
+import AppKit
 
 typealias Joint = VNHumanHandPoseObservation.JointName
 
-func dist(_ a: CGPoint, _ b: CGPoint) -> CGFloat {
-    hypot(a.x - b.x, a.y - b.y)
-}
+func dist(_ a: CGPoint, _ b: CGPoint) -> CGFloat { hypot(a.x - b.x, a.y - b.y) }
+func midpoint(_ a: CGPoint, _ b: CGPoint) -> CGPoint { CGPoint(x: (a.x + b.x) / 2, y: (a.y + b.y) / 2) }
 
+// Names a hand shape from its joints (0...1 coordinates, y grows downward)
 func classify(_ j: [Joint: CGPoint]) -> String {
-    guard let wrist = j[.wrist], let middleMCP = j[.middleMCP],
+    guard let wrist = j[.wrist], let middleMCP = j[.middleMCP], let indexMCP = j[.indexMCP],
           let thumbTip = j[.thumbTip], let indexTip = j[.indexTip] else { return "other" }
 
     let size = dist(wrist, middleMCP)
@@ -17,6 +18,7 @@ func classify(_ j: [Joint: CGPoint]) -> String {
 
     if dist(thumbTip, indexTip) / size < 0.35 { return "pinch" }
 
+    // A finger is up if its tip is farther from the wrist than its middle joint
     func up(_ tip: Joint, _ pip: Joint) -> Bool {
         guard let t = j[tip], let p = j[pip] else { return false }
         return dist(t, wrist) > dist(p, wrist) * 1.15
@@ -26,11 +28,26 @@ func classify(_ j: [Joint: CGPoint]) -> String {
     let ring = up(.ringTip, .ringPIP)
     let pinky = up(.littleTip, .littlePIP)
 
-    if index && middle && ring && pinky { return "palm" }
-    if !index && !middle && !ring && !pinky { return "fist" }
-    if index && middle && ring && !pinky { return "three" }
-    if index && middle && !ring && !pinky { return "two" }
-    return "other"
+    // Thumb sticking out, away from the index knuckle
+    let thumbOut = dist(thumbTip, indexMCP) / size > 0.65
+
+    switch (index, middle, ring, pinky) {
+    case (true, true, true, true):
+        return thumbOut ? "palm" : "four"
+    case (true, true, true, false):
+        return "three"
+    case (true, true, false, false):
+        return "two"
+    case (true, false, false, false):
+        return thumbOut ? "L" : "point"
+    case (false, false, false, false):
+        guard thumbOut else { return "fist" }
+        if thumbTip.y < min(wrist.y, indexMCP.y) - 0.2 * size { return "thumbsUp" }
+        if thumbTip.y > max(wrist.y, indexMCP.y) + 0.2 * size { return "thumbsDown" }
+        return "fist"
+    default:
+        return "other"
+    }
 }
 
 final class GestureEngine: ObservableObject {
@@ -43,32 +60,53 @@ final class GestureEngine: ObservableObject {
     private var stable: [String: String] = [:]
     private var quietUntil = Date.distantPast
 
-    // Play / pause
-    private var fistStart: Date?
-    private var fistFired = false
+    // Holding a pose still (for fist, thumbs, desktops, screenshot)
+    private var holdPose: [String: String] = [:]
+    private var holdStart: [String: Date] = [:]
+    private var holdAnchor: [String: CGPoint] = [:]
+    private var holdFired: [String: Bool] = [:]
 
-    // Volume (right pinch)
+    // Twisting a fist like a knob
+    private var knobAngle: [String: CGFloat] = [:]
+    private var knobUsed: [String: Bool] = [:]
+
+    // Volume (right pinch) and brightness (left pinch)
     private var pinchY0: CGFloat?
     private var pinchBase = 0
     private var lastVolume = 0
-
-    // Brightness (left pinch)
     private var brightY0: CGFloat?
     private var brightSteps = 0
 
+    // Zoom (both hands pinching)
+    private var zoomBase: CGFloat?
+
+    // Air mouse (right hand)
+    private var cursor: CGPoint?
+    private var lastPosted: CGPoint?
+    private var lastPointTime = Date.distantPast
+    private var mouseDown = false
+
+    // Scrolling (right hand, two fingers)
+    private var lastScroll: CGPoint?
+
     // Swipes
-    private var history: [(t: Date, x: CGFloat, y: CGFloat)] = []
-    private var lastPose: String?
+    private var history: [String: [(t: Date, x: CGFloat, y: CGFloat)]] = [:]
+    private var swipePose: [String: String] = [:]
     private var lastSwipe = Date.distantPast
     private var cmdHeld = false
     private var lastAppSwipe = Date.distantPast
-    
-    // Called when gestures are turned off: never leave Cmd stuck down
+
+    private var screenshotFired = false
+
+    private var airMouseOn: Bool { UserDefaults.standard.bool(forKey: "airMouse") }
+
+    // Called when gestures are turned off: never leave Cmd or the mouse button stuck down
     func reset() {
         if cmdHeld {
             key(KEY_CMD, down: false)
             cmdHeld = false
         }
+        releaseMouse()
         poses = [:]
         status = ""
     }
@@ -76,11 +114,11 @@ final class GestureEngine: ObservableObject {
     func process(_ hands: [HandInfo]) {
         let now = Date()
         var current: [String: String] = [:]
+        var handBySide: [String: HandInfo] = [:]
 
+        // 1. Steady poses: only trust a pose after 6 frames in a row
         for hand in hands {
             let side = hand.isLeft ? "Left" : "Right"
-
-            // Only trust a pose after 6 frames in a row
             let raw = classify(hand.joints)
             if raw == rawPose[side] {
                 rawCount[side, default: 0] += 1
@@ -91,33 +129,159 @@ final class GestureEngine: ObservableObject {
             if rawCount[side, default: 0] >= 6 { stable[side] = raw }
             let pose = stable[side] ?? "other"
             current[side] = pose
-
-            // While pinching (and briefly after), block every other gesture
-            if pose == "pinch" { quietUntil = now.addingTimeInterval(0.6) }
-
-            handlePinch(hand, side: side, pose: pose)
-            handleSwipe(hand, pose: pose, now: now)
+            handBySide[side] = hand
+            trackHold(side: side, pose: pose, hand: hand, now: now)
         }
 
-        handleFist(anyFist: current.values.contains("fist"), now: now)
+        // Forget per-hand state for hands that left the frame
+        for side in ["Left", "Right"] where handBySide[side] == nil {
+            holdPose[side] = nil
+            history[side] = nil
+            knobAngle[side] = nil
+            lastScroll = side == "Right" ? nil : lastScroll
+        }
 
-        // Release Cmd once you stop swiping through apps
-        if cmdHeld && now.timeIntervalSince(lastAppSwipe) > 1.0 {
-            key(KEY_CMD, down: false)
-            cmdHeld = false
+        // While pinching (and briefly after), block swipes and fists
+        if current.values.contains("pinch") { quietUntil = now.addingTimeInterval(0.6) }
+
+        // 2. Two-hand gestures
+        let bothPinch = current["Left"] == "pinch" && current["Right"] == "pinch"
+        let bothL = current["Left"] == "L" && current["Right"] == "L"
+
+        if bothPinch, let left = handBySide["Left"], let right = handBySide["Right"] {
+            handleZoom(left, right)
+        } else {
+            zoomBase = nil
+        }
+        if bothL { handleScreenshot(now: now) } else { screenshotFired = false }
+
+        // 3. One-hand gestures
+        for (side, hand) in handBySide {
+            let pose = current[side] ?? "other"
+
+            if side == "Right", airMouseOn, !bothL, !bothPinch, handleMouse(hand, pose: pose, now: now) {
+                continue   // this hand is the mouse right now
+            }
+            if bothPinch {
+                pinchY0 = nil
+                brightY0 = nil
+            } else {
+                handlePinch(hand, side: side, pose: pose)
+            }
+            handleFist(hand, side: side, pose: pose, now: now)
+            handleThumbs(side: side, pose: pose, now: now)
+            if side == "Left" && !bothL { handleDesktops(side: side, pose: pose, now: now) }
+            if side == "Right" { handleScroll(hand, pose: pose) }
+            handleSwipe(hand, side: side, pose: pose, now: now)
+        }
+
+        // Let go of the mouse button if the mouse hand is gone
+        if mouseDown && (handBySide["Right"] == nil || !airMouseOn || bothPinch || bothL) {
+            releaseMouse()
+        }
+
+        // App switcher stays open while you hold two fingers up
+        if cmdHeld {
+            if current.values.contains("fist") {
+                // Cancel: Esc closes the switcher without switching
+                tap(KEY_ESC, flags: .maskCommand)
+                key(KEY_CMD, down: false)
+                cmdHeld = false
+                for (side, pose) in current where pose == "fist" {
+                    holdFired[side] = true   // don't also play/pause with this fist
+                    knobUsed[side] = true
+                }
+                status = "App switch cancelled"
+            } else if !current.values.contains("two") || now.timeIntervalSince(lastAppSwipe) > 5.0 {
+                key(KEY_CMD, down: false)   // lowered your hand: select the highlighted app
+                cmdHeld = false
+                status = "App selected"
+            }
         }
 
         poses = current
     }
 
-    // Volume and brightness: pinch, then move up or down
+    // MARK: - Holding still
+
+    private func trackHold(side: String, pose: String, hand: HandInfo, now: Date) {
+        guard let palm = hand.joints[.middleMCP] else { return }
+        if holdPose[side] != pose {
+            holdPose[side] = pose
+            holdStart[side] = now
+            holdAnchor[side] = palm
+            holdFired[side] = false
+        } else if let anchor = holdAnchor[side], dist(palm, anchor) > 0.04 {
+            holdStart[side] = now   // hand moved: start timing again
+            holdAnchor[side] = palm
+        }
+    }
+
+    private func heldStill(_ side: String, for seconds: TimeInterval, now: Date) -> Bool {
+        guard holdFired[side] != true, let start = holdStart[side] else { return false }
+        return now.timeIntervalSince(start) >= seconds
+    }
+
+    // MARK: - Air mouse
+
+    /// Returns true while this hand is acting as the mouse.
+    private func handleMouse(_ hand: HandInfo, pose: String, now: Date) -> Bool {
+        let pointing = pose == "point" || pose == "L"
+        // A pinch right after pointing is a click, not volume
+        let clicking = pose == "pinch" && (mouseDown || now.timeIntervalSince(lastPointTime) < 0.5)
+
+        if mouseDown && !clicking { releaseMouse() }
+
+        // The index knuckle barely moves when you pinch, so the cursor doesn't jump on click
+        guard pointing || clicking, let knuckle = hand.joints[.indexMCP] else {
+            cursor = nil
+            return false
+        }
+        if pointing { lastPointTime = now }
+
+        // The middle 60% of the camera view covers the whole screen (mirrored, like a selfie)
+        let screen = CGDisplayBounds(CGMainDisplayID())
+        let nx = min(max(((1 - knuckle.x) - 0.2) / 0.6, 0), 1)
+        let ny = min(max((knuckle.y - 0.2) / 0.6, 0), 1)
+        let target = CGPoint(x: screen.minX + nx * screen.width, y: screen.minY + ny * screen.height)
+
+        // Smooth out jitter: move part of the way toward the target each frame
+        let smoothed: CGPoint
+        if let c = cursor {
+            smoothed = CGPoint(x: c.x + (target.x - c.x) * 0.35, y: c.y + (target.y - c.y) * 0.35)
+        } else {
+            smoothed = target
+        }
+        cursor = smoothed
+
+        if clicking && !mouseDown {
+            mouseButton(down: true, at: smoothed)
+            mouseDown = true
+            status = "Click"
+        }
+        if lastPosted == nil || dist(smoothed, lastPosted!) > 1 {
+            moveMouse(to: smoothed, dragging: mouseDown)
+            lastPosted = smoothed
+        }
+        if pointing { status = "Mouse" }
+        return true
+    }
+
+    private func releaseMouse() {
+        guard mouseDown else { return }
+        mouseButton(down: false, at: cursor ?? lastPosted ?? .zero)
+        mouseDown = false
+    }
+
+    // MARK: - Pinch: volume and brightness
+
     private func handlePinch(_ hand: HandInfo, side: String, pose: String) {
         guard pose == "pinch",
               let thumb = hand.joints[.thumbTip], let index = hand.joints[.indexTip] else {
             if side == "Right" { pinchY0 = nil } else { brightY0 = nil }
             return
         }
-        let y = (thumb.y + index.y) / 2   // smaller y = higher on screen
+        let y = (thumb.y + index.y) / 2   // smaller y = higher
 
         if side == "Right" {
             if pinchY0 == nil {
@@ -143,57 +307,156 @@ final class GestureEngine: ObservableObject {
         }
     }
 
-    // Play / pause: hold a fist
-    private func handleFist(anyFist: Bool, now: Date) {
-        guard anyFist, now > quietUntil else {
-            if !anyFist { fistStart = nil; fistFired = false }
+    // MARK: - Zoom: both hands pinching
+
+    private func handleZoom(_ left: HandInfo, _ right: HandInfo) {
+        guard let lt = left.joints[.thumbTip], let li = left.joints[.indexTip],
+              let rt = right.joints[.thumbTip], let ri = right.joints[.indexTip] else { return }
+        let gap = dist(midpoint(lt, li), midpoint(rt, ri))
+        guard let base = zoomBase else {
+            zoomBase = gap
             return
         }
-        if fistStart == nil {
-            fistStart = now
-        } else if !fistFired, now.timeIntervalSince(fistStart!) > 0.6 {
+        if gap > base * 1.15 {
+            tap(KEY_EQUAL, flags: .maskCommand)
+            zoomBase = gap
+            status = "Zoom in"
+        } else if gap < base * 0.87 {
+            tap(KEY_MINUS, flags: .maskCommand)
+            zoomBase = gap
+            status = "Zoom out"
+        }
+    }
+
+    // MARK: - Fist: hold for play/pause, twist like a knob to skip
+
+    private func handleFist(_ hand: HandInfo, side: String, pose: String, now: Date) {
+        guard pose == "fist", now > quietUntil,
+              let wrist = hand.joints[.wrist], let knuckle = hand.joints[.middleMCP] else {
+            knobAngle[side] = nil
+            knobUsed[side] = false
+            return
+        }
+
+        let angle = atan2(knuckle.y - wrist.y, knuckle.x - wrist.x)
+        if let start = knobAngle[side] {
+            var turn = angle - start
+            if turn > .pi { turn -= 2 * .pi }
+            if turn < -.pi { turn += 2 * .pi }
+            if abs(turn) > 0.35 {   // about 20 degrees; swap LEFT/RIGHT if it feels backwards
+                tap(turn > 0 ? KEY_RIGHT : KEY_LEFT)
+                knobAngle[side] = angle
+                knobUsed[side] = true
+                status = turn > 0 ? "Forward" : "Back"
+            }
+        } else {
+            knobAngle[side] = angle
+        }
+
+        // A still, untwisted fist toggles play/pause
+        if knobUsed[side] != true, heldStill(side, for: 0.6, now: now) {
             mediaKey(NX_PLAY)
-            fistFired = true
+            holdFired[side] = true
             status = "Play / pause"
         }
     }
 
-    // Swipes: palm = tabs / Mission Control, two = apps, three = tracks
-    private func handleSwipe(_ hand: HandInfo, pose: String, now: Date) {
-        if pose != lastPose {
-            history.removeAll()
-            lastPose = pose
+    // MARK: - Thumbs: mute / unmute
+
+    private func handleThumbs(side: String, pose: String, now: Date) {
+        guard pose == "thumbsUp" || pose == "thumbsDown", heldStill(side, for: 0.4, now: now) else { return }
+        setMuted(pose == "thumbsDown")
+        holdFired[side] = true
+        status = pose == "thumbsDown" ? "Muted" : "Unmuted"
+    }
+
+    // MARK: - Desktops: left hand holds up 1-4 fingers
+
+    private func handleDesktops(side: String, pose: String, now: Date) {
+        let number: Int?
+        switch pose {
+        case "point", "L": number = 1
+        case "two": number = 2
+        case "three": number = 3
+        case "four": number = 4
+        default: number = nil
         }
-        guard ["palm", "two", "three"].contains(pose), now > quietUntil,
+        guard let number, !cmdHeld, heldStill(side, for: 1.0, now: now) else { return }
+        tap(KEY_DIGITS[number - 1], flags: .maskControl)   // Ctrl+1...4
+        holdFired[side] = true
+        status = "Desktop \(number)"
+    }
+
+    // MARK: - Screenshot: both hands make an L
+
+    private func handleScreenshot(now: Date) {
+        guard !screenshotFired,
+              heldStill("Left", for: 0.5, now: now), heldStill("Right", for: 0.5, now: now) else { return }
+        tap(KEY_3, flags: [.maskCommand, .maskShift])   // Cmd+Shift+3
+        screenshotFired = true
+        status = "Screenshot"
+    }
+
+    // MARK: - Scroll: right hand, two fingers, move up or down
+
+    private func handleScroll(_ hand: HandInfo, pose: String) {
+        guard pose == "two", !cmdHeld, let palm = hand.joints[.middleMCP] else {
+            lastScroll = nil
+            return
+        }
+        defer { lastScroll = palm }
+        guard let last = lastScroll else { return }
+        let dy = palm.y - last.y
+        let dx = palm.x - last.x
+        guard abs(dy) > 0.004, abs(dy) > abs(dx) else { return }
+        scroll(Int32(-dy * 3000))   // flip the minus sign if it scrolls the wrong way
+        status = "Scroll"
+    }
+
+    // MARK: - Swipes
+
+    private func handleSwipe(_ hand: HandInfo, side: String, pose: String, now: Date) {
+        if pose != swipePose[side] {
+            history[side] = []
+            swipePose[side] = pose
+        }
+        guard ["palm", "four", "two", "three"].contains(pose), now > quietUntil,
               let palm = hand.joints[.middleMCP] else { return }
 
-        history.append((now, palm.x, palm.y))
-        history.removeAll { now.timeIntervalSince($0.t) > 0.35 }
-        guard history.count >= 2, now.timeIntervalSince(lastSwipe) > 0.7 else { return }
+        var h = history[side] ?? []
+        h.append((now, palm.x, palm.y))
+        h.removeAll { now.timeIntervalSince($0.t) > 0.35 }
+        history[side] = h
+        guard h.count >= 2, now.timeIntervalSince(lastSwipe) > 0.7 else { return }
 
         // The camera image isn't mirrored, so flip x to get screen direction
-        let dx = -(history.last!.x - history.first!.x)
-        let dy = history.last!.y - history.first!.y
+        let dx = -(h.last!.x - h.first!.x)
+        let dy = h.last!.y - h.first!.y
 
         var swipe: String?
         if abs(dx) > 0.18 && abs(dx) > 2 * abs(dy) {
             swipe = dx > 0 ? "right" : "left"
         } else if dy < -0.18 && abs(dy) > 2 * abs(dx) {
             swipe = "up"
+        } else if dy > 0.18 && abs(dy) > 2 * abs(dx) && h.last!.y < 0.8 {
+            swipe = "down"   // must stay in frame, so just lowering your hand doesn't count
         }
         guard let swipe else { return }
 
         lastSwipe = now
-        history.removeAll()
+        history[side] = []
+        let flatHand = pose == "palm" || pose == "four"
 
-        switch (pose, swipe) {
-        case ("palm", "up"):
+        if flatHand && swipe == "up" {
             tap(KEY_UP, flags: .maskControl)
             status = "Mission Control"
-        case ("palm", _):
+        } else if flatHand && swipe == "down" {
+            tap(KEY_M, flags: .maskCommand)
+            status = "Minimize window"
+        } else if flatHand {
             tap(KEY_TAB, flags: swipe == "right" ? .maskControl : [.maskControl, .maskShift])
             status = "Tab \(swipe)"
-        case ("two", "left"), ("two", "right"):
+        } else if pose == "two" && (swipe == "left" || swipe == "right") {
             if !cmdHeld {
                 key(KEY_CMD, down: true, flags: .maskCommand)
                 cmdHeld = true
@@ -201,11 +464,9 @@ final class GestureEngine: ObservableObject {
             tap(KEY_TAB, flags: swipe == "right" ? .maskCommand : [.maskCommand, .maskShift])
             lastAppSwipe = now
             status = "App \(swipe)"
-        case ("three", "left"), ("three", "right"):
+        } else if pose == "three" && (swipe == "left" || swipe == "right") {
             mediaKey(swipe == "right" ? NX_NEXT : NX_PREVIOUS)
             status = "Track \(swipe)"
-        default:
-            break
         }
     }
 }

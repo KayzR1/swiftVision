@@ -5,6 +5,10 @@ import ServiceManagement
 struct HandGestureApp: App {
     @StateObject private var camera = Camera()
 
+    init() {
+        UserDefaults.standard.register(defaults: ["airMouse": true])
+    }
+
     var body: some Scene {
         MenuBarExtra {
             MenuPanel(camera: camera)
@@ -19,8 +23,13 @@ struct MenuPanel: View {
     @ObservedObject var camera: Camera
     @State private var launchAtLogin = SMAppService.mainApp.status == .enabled
 
+    @AppStorage("airMouse") private var airMouse = true
+    @AppStorage("headScroll") private var headScroll = false
+    @AppStorage("lookAwayPause") private var lookAwayPause = false
+    @AppStorage("walkAwayLock") private var walkAwayLock = false
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: 10) {
             ContentView(camera: camera)
                 .frame(width: 400, height: 260)
                 .clipShape(RoundedRectangle(cornerRadius: 8))
@@ -43,7 +52,6 @@ struct MenuPanel: View {
                 set: { $0 ? camera.start() : camera.stop() }
             ))
 
-            // Face lock
             Toggle("Face Lock (only my hands)", isOn: Binding(
                 get: { camera.faceLockOn },
                 set: { camera.setFaceLock($0) }
@@ -59,6 +67,16 @@ struct MenuPanel: View {
                     .foregroundStyle(.secondary)
             }
 
+            Divider()
+
+            Text("Extras").font(.headline)
+            Toggle("Air mouse (point to move, pinch to click)", isOn: $airMouse)
+            Toggle("Scroll by tilting my head", isOn: $headScroll)
+            Toggle("Pause music when I look away", isOn: $lookAwayPause)
+            Toggle("Lock my Mac when I walk away", isOn: $walkAwayLock)
+
+            Divider()
+
             Toggle("Launch at Login", isOn: Binding(
                 get: { launchAtLogin },
                 set: { on in
@@ -71,8 +89,6 @@ struct MenuPanel: View {
                     }
                 }
             ))
-
-            Divider()
 
             Button("Quit Hand Gesture") { NSApp.terminate(nil) }
                 .keyboardShortcut("q")

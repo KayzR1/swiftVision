@@ -42,7 +42,7 @@
       ],
       "build-settings": {
         "ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME": "AccentColor",
-        "AUTOMATION_APPLE_EVENTS": "NO",
+        "AUTOMATION_APPLE_EVENTS": "YES",
         "CODE_SIGN_STYLE": "Automatic",
         "CURRENT_PROJECT_VERSION": "1",
         "DEVELOPMENT_TEAM": "RKDGF8825N",
@@ -56,6 +56,7 @@
         "ENABLE_RESOURCE_ACCESS_LOCATION": "NO",
         "ENABLE_RESOURCE_ACCESS_PHOTO_LIBRARY": "NO",
         "GENERATE_INFOPLIST_FILE": "YES",
+        "INFOPLIST_KEY_NSAppleEventsUsageDescription": "",
         "INFOPLIST_KEY_NSCameraUsageDescription": "",
         "INFOPLIST_KEY_UIApplicationSceneManifest_Generation[sdk=iphoneos*]": "YES",
         "INFOPLIST_KEY_UIApplicationSceneManifest_Generation[sdk=iphonesimulator*]": "YES",
