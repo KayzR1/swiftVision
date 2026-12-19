@@ -29,6 +29,8 @@ final class Camera: NSObject, ObservableObject {
     let engine = GestureEngine()
     private let faceLock = FaceLock()
     private let head = HeadTracker()
+    private let hud = HUD()
+    private var cancellables = Set<AnyCancellable>()
     private var configured = false
 
     /// Set by the menu panel. Hand dots are only sent to the screen while it's open.
@@ -67,6 +69,14 @@ final class Camera: NSObject, ObservableObject {
         head.onStatus = { [weak self] text in
             DispatchQueue.main.async { self?.engine.status = text }
         }
+
+        // On-screen label: show each new status, except the constant "Mouse" while pointing
+        engine.$status
+            .removeDuplicates()
+            .filter { !$0.isEmpty && $0 != "Mouse" }
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] text in self?.hud.show(text) }
+            .store(in: &cancellables)
 
         watchSystemEvents()
         checkPower()

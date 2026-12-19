@@ -6,7 +6,7 @@ struct HandGestureApp: App {
     @StateObject private var camera = Camera()
 
     init() {
-        UserDefaults.standard.register(defaults: ["airMouse": true])
+        UserDefaults.standard.register(defaults: ["airMouse": true, "showHUD": true])
     }
 
     var body: some Scene {
@@ -24,6 +24,7 @@ struct MenuPanel: View {
     @State private var launchAtLogin = SMAppService.mainApp.status == .enabled
 
     @AppStorage("airMouse") private var airMouse = true
+    @AppStorage("showHUD") private var showHUD = true
     @AppStorage("headScroll") private var headScroll = false
     @AppStorage("lookAwayPause") private var lookAwayPause = false
     @AppStorage("walkAwayLock") private var walkAwayLock = false
@@ -76,6 +77,10 @@ struct MenuPanel: View {
             Divider()
 
             Text("Extras").font(.headline)
+            Toggle("Show gesture labels on screen", isOn: $showHUD)
+            Text("Hold an open palm still for 2 seconds to pause or resume gestures.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
             Toggle("Air mouse (point to move, pinch to click)", isOn: $airMouse)
             Toggle("Scroll by tilting my head", isOn: $headScroll)
             Toggle("Pause music when I look away", isOn: $lookAwayPause)

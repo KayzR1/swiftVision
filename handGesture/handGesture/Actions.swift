@@ -55,8 +55,11 @@ func mouseButton(down: Bool, at point: CGPoint, clickCount: Int = 1) {
 }
 
 func scroll(_ pixels: Int32) {
-    CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 1,
-            wheel1: pixels, wheel2: 0, wheel3: 0)?.post(tap: .cghidEventTap)
+    guard let event = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 1,
+                              wheel1: pixels, wheel2: 0, wheel3: 0) else { return }
+    // "Continuous" = trackpad-style pixel scrolling, so apps scroll smoothly instead of in notches
+    event.setIntegerValueField(.scrollWheelEventIsContinuous, value: 1)
+    event.post(tap: .cghidEventTap)
 }
 
 // MARK: - System

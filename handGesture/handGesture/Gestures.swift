@@ -104,6 +104,7 @@ struct OneEuroFilter {
 final class GestureEngine: ObservableObject {
     @Published var poses: [String: String] = [:]
     @Published var status = ""
+    @Published var paused = false   // hold an open palm still for 2 s to toggle
 
     // Pose smoothing
     private var rawPose: [String: String] = [:]
@@ -158,7 +159,17 @@ final class GestureEngine: ObservableObject {
     private var clickCount = 1
 
     // Scrolling (right hand, two fingers)
-    private var lastScroll: CGPoint?
+    private let scrollGain = 2500.0   // pixels per full camera height at slow speed. Raise to scroll faster.
+    private var scrollFilter = OneEuroFilter(minCutoff: 1.0, beta: 2.0)
+    private var scrolling = false
+    private var lastScrollY: Double?
+    private var lastScrollX: Double?
+    private var lastScrollT: TimeInterval?
+    private var scrollVelocity = 0.0   // pixels per second, smoothed
+    private var pendingScroll = 0.0    // pixels still to scroll from recent frames
+    private var momentum = 0.0         // glide after a flick, pixels per second
+    private var scrollRemainder = 0.0
+    private var scrollTimer: Timer?
     private var lastScrollTime = Date.distantPast
 
     // Swipes
@@ -174,13 +185,26 @@ final class GestureEngine: ObservableObject {
 
     // Called when gestures are turned off: never leave Cmd or the mouse button stuck down
     func reset() {
+        releaseEverything()
+        poses = [:]
+        status = ""
+    }
+
+    private func releaseEverything() {
         if cmdHeld {
             key(KEY_CMD, down: false)
             cmdHeld = false
         }
         releaseMouse()
-        poses = [:]
-        status = ""
+        pinchHeld = false
+        pinchFrames = 0
+        openFrames = 0
+        cursor = nil
+        pinchY0 = nil
+        brightY0 = nil
+        zoomBase = nil
+        stopScroll()
+        history = [:]
     }
 
     func process(_ hands: [HandInfo]) {
@@ -210,7 +234,21 @@ final class GestureEngine: ObservableObject {
             holdPose[side] = nil
             history[side] = nil
             knobAngle[side] = nil
-            if side == "Right" { lastScroll = nil }
+            if side == "Right" { endScroll(fling: true) }   // flicked out of frame: let it glide
+        }
+
+        // Pause switch: hold an open palm still for 2 seconds (either hand) to pause or resume.
+        // Stops natural hand movement (like talking on a video call) from triggering anything.
+        for (side, pose) in current where pose == "palm" && heldStill(side, for: 2.0, now: now) {
+            holdFired[side] = true   // lower or change your hand before it can toggle again
+            paused.toggle()
+            if paused { releaseEverything() }
+            status = paused ? "Gestures paused (hold palm 2s to resume)" : "Gestures on"
+            break
+        }
+        if paused {
+            poses = current
+            return
         }
 
         // While pinching (and briefly after), block swipes and fists
@@ -531,20 +569,117 @@ final class GestureEngine: ObservableObject {
     }
 
     // MARK: - Scroll: right hand, two fingers, move up or down
+    //
+    // 1. The palm height goes through a One Euro filter (no jitter, little lag).
+    // 2. Faster hand movement scrolls further per centimeter (acceleration, like a trackpad).
+    // 3. Each camera frame's scroll is spread over 60 small steps per second instead of
+    //    one jump per frame, so it looks smooth even though the camera runs at 15 fps.
+    // 4. Flick and drop your fingers mid-move and it keeps gliding, then slows (momentum).
+    //    Starting a new scroll, pinching, or making a fist stops the glide.
 
     private func handleScroll(_ hand: HandInfo, pose: String) {
-        guard pose == "two", !cmdHeld, let palm = hand.joints[.middleMCP] else {
-            lastScroll = nil
+        // End right away when your fingers fold, instead of waiting for the 6-frame pose check,
+        // so lowering your hand after scrolling doesn't scroll more
+        let stillTwo = rawPose["Right"] == "two"
+        guard pose == "two", stillTwo, !cmdHeld, let palm = hand.joints[.middleMCP] else {
+            endScroll(fling: true)
+            if pose == "pinch" || pose == "fist" { stopMomentum() }
             return
         }
-        defer { lastScroll = palm }
-        guard let last = lastScroll else { return }
-        let dy = palm.y - last.y
-        let dx = palm.x - last.x
-        guard abs(dy) > 0.004, abs(dy) > abs(dx) else { return }
-        scroll(Int32(dy * 3000))   // inverted; lower 3000 to scroll slower
+
+        let t = Date().timeIntervalSinceReferenceDate
+        let y = scrollFilter.filter(Double(palm.y), at: t)
+        let x = Double(palm.x)
+        defer {
+            lastScrollY = y
+            lastScrollX = x
+            lastScrollT = t
+        }
+        guard let ly = lastScrollY, let lx = lastScrollX, let lt = lastScrollT, t > lt else {
+            // Scroll just started: cancel any glide still running
+            scrolling = true
+            stopMomentum()
+            return
+        }
+
+        let dt = t - lt
+        let dy = y - ly
+        let dx = x - lx
+        guard abs(dy) > 0.001, abs(dy) > abs(dx) else {
+            scrollVelocity *= 0.5   // hand paused: don't fling from an old speed
+            return
+        }
+
+        // Speed in camera-heights per second. Slow = precise, fast = covers more ground.
+        let speed = abs(dy) / dt
+        let gain = scrollGain * min(1 + speed * 1.5, 4)
+        let pixels = dy * gain   // positive = hand moving down (inverted, as you set it)
+
+        pendingScroll += pixels
+        scrollVelocity = scrollVelocity * 0.6 + (pixels / dt) * 0.4
         lastScrollTime = Date()
         status = "Scroll"
+        startScrollTimer()
+    }
+
+    private func endScroll(fling: Bool) {
+        guard scrolling else { return }
+        scrolling = false
+        if fling && abs(scrollVelocity) > 300 {
+            momentum = max(min(scrollVelocity, 6000), -6000)
+            startScrollTimer()
+        }
+        scrollVelocity = 0
+        lastScrollY = nil
+        lastScrollX = nil
+        lastScrollT = nil
+        scrollFilter.reset()
+    }
+
+    private func stopMomentum() {
+        momentum = 0
+    }
+
+    private func stopScroll() {
+        endScroll(fling: false)
+        pendingScroll = 0
+        momentum = 0
+        scrollRemainder = 0
+        scrollTimer?.invalidate()
+        scrollTimer = nil
+    }
+
+    // Runs only while there's scrolling left to do, then switches itself off
+    private func startScrollTimer() {
+        guard scrollTimer == nil else { return }
+        let timer = Timer(timeInterval: 1.0 / 60, repeats: true) { [weak self] _ in
+            self?.scrollTick()
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        scrollTimer = timer
+    }
+
+    private func scrollTick() {
+        // Ease out the queued scroll: 30% of what's left each tick
+        let step = pendingScroll * 0.3
+        pendingScroll -= step
+
+        var total = step + momentum / 60
+        momentum *= 0.95
+        if abs(momentum) < 30 { momentum = 0 }
+
+        // Keep fractions of a pixel for the next tick so slow scrolls still move
+        total += scrollRemainder
+        let whole = total.rounded(.towardZero)
+        scrollRemainder = total - whole
+        if whole != 0 { scroll(Int32(whole)) }
+
+        if abs(pendingScroll) < 0.5 && momentum == 0 {
+            pendingScroll = 0
+            scrollRemainder = 0
+            scrollTimer?.invalidate()
+            scrollTimer = nil
+        }
     }
 
     // MARK: - Swipes
