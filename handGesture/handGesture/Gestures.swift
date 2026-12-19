@@ -50,6 +50,57 @@ func classify(_ j: [Joint: CGPoint]) -> String {
     }
 }
 
+// One Euro filter (Casiez, Roussel & Vogel, CHI 2012).
+// A low-pass filter whose cutoff rises with speed: heavy smoothing when the hand is
+// nearly still (no jitter), light smoothing when it moves fast (no lag).
+struct OneEuroFilter {
+    var minCutoff: Double   // Hz. Lower = less jitter at rest, more lag when slow.
+    var beta: Double        // How fast the cutoff rises with speed. Higher = less lag when fast.
+    var dCutoff: Double = 1.0
+
+    private var x: Double?
+    private var dx = 0.0
+    private var lastTime: TimeInterval?
+
+    init(minCutoff: Double, beta: Double) {
+        self.minCutoff = minCutoff
+        self.beta = beta
+    }
+
+    // Weight of the new sample for a low-pass filter with this cutoff and time step
+    private func alpha(_ cutoff: Double, _ dt: Double) -> Double {
+        let tau = 1.0 / (2 * .pi * cutoff)
+        return 1.0 / (1.0 + tau / dt)
+    }
+
+    mutating func filter(_ value: Double, at time: TimeInterval) -> Double {
+        guard let prev = x, let t0 = lastTime, time > t0 else {
+            x = value
+            dx = 0
+            lastTime = time
+            return value
+        }
+        let dt = time - t0
+        lastTime = time
+
+        // Smoothed speed
+        let rawDx = (value - prev) / dt
+        dx += alpha(dCutoff, dt) * (rawDx - dx)
+
+        // Cutoff grows with speed
+        let cutoff = minCutoff + beta * abs(dx)
+        let next = prev + alpha(cutoff, dt) * (value - prev)
+        x = next
+        return next
+    }
+
+    mutating func reset() {
+        x = nil
+        dx = 0
+        lastTime = nil
+    }
+}
+
 final class GestureEngine: ObservableObject {
     @Published var poses: [String: String] = [:]
     @Published var status = ""
@@ -82,9 +133,24 @@ final class GestureEngine: ObservableObject {
 
     // Air mouse (right hand)
     private var cursor: CGPoint?
+    // Values are for screen pixels. If it feels jittery when still, lower minCutoff (try 0.5).
+    // If it lags when you move fast, raise beta (try 0.02).
+    private var filterX = OneEuroFilter(minCutoff: 1.0, beta: 0.007)
+    private var filterY = OneEuroFilter(minCutoff: 1.0, beta: 0.007)
     private var lastPosted: CGPoint?
     private var lastPointTime = Date.distantPast
     private var mouseDown = false
+
+    // Clicking reads the raw thumb-index gap every frame instead of waiting for the
+    // 6-frame pose check, so quick pinches aren't missed. Two thresholds (hysteresis)
+    // stop it flickering on and off when your fingers sit near the edge.
+    private let pinchOn: CGFloat = 0.40    // gap / hand size below this = pinched
+    private let pinchOff: CGFloat = 0.55   // above this = released
+    private var pinchFrames = 0
+    private var openFrames = 0
+    private var pinchHeld = false
+    private var pressPoint: CGPoint?
+    private var dragging = false
 
     // Scrolling (right hand, two fingers)
     private var lastScroll: CGPoint?
@@ -177,8 +243,11 @@ final class GestureEngine: ObservableObject {
         }
 
         // Let go of the mouse button if the mouse hand is gone
-        if mouseDown && (handBySide["Right"] == nil || !airMouseOn || bothPinch || bothL) {
+        if handBySide["Right"] == nil || !airMouseOn || bothPinch || bothL {
             releaseMouse()
+            pinchHeld = false
+            pinchFrames = 0
+            openFrames = 0
         }
 
         // App switcher stays open while you hold two fingers up
@@ -225,20 +294,42 @@ final class GestureEngine: ObservableObject {
 
     // MARK: - Air mouse
 
+    /// Thumb-to-index gap divided by hand size (nil if joints are missing)
+    private func pinchRatio(_ hand: HandInfo) -> CGFloat? {
+        guard let wrist = hand.joints[.wrist], let mcp = hand.joints[.middleMCP],
+              let thumb = hand.joints[.thumbTip], let index = hand.joints[.indexTip] else { return nil }
+        let size = dist(wrist, mcp)
+        return size > 0 ? dist(thumb, index) / size : nil
+    }
+
     /// Returns true while this hand is acting as the mouse.
     private func handleMouse(_ hand: HandInfo, pose: String, now: Date) -> Bool {
         let pointing = pose == "point" || pose == "L"
-        // A pinch right after pointing is a click, not volume
-        let clicking = pose == "pinch" && (mouseDown || now.timeIntervalSince(lastPointTime) < 0.5)
+        let recentlyPointed = now.timeIntervalSince(lastPointTime) < 0.6
+        let ratio = pinchRatio(hand)
 
-        if mouseDown && !clicking { releaseMouse() }
+        // Raw pinch with hysteresis: 2 frames in a row to press, 2 to release
+        if let r = ratio {
+            if r < pinchOn { pinchFrames += 1; openFrames = 0 }
+            else if r > pinchOff { openFrames += 1; pinchFrames = 0 }
+        }
+        if !pinchHeld && pinchFrames >= 2 && (pointing || recentlyPointed) { pinchHeld = true }
+        if pinchHeld && openFrames >= 2 { pinchHeld = false }
 
-        // The index knuckle barely moves when you pinch, so the cursor doesn't jump on click
-        guard pointing || clicking, let knuckle = hand.joints[.indexMCP] else {
+        // Stay in mouse mode while pointing, pinching to click, or just after a click
+        // (so the pinch doesn't turn into a volume change)
+        let active = pointing || pinchHeld || (pose == "pinch" && recentlyPointed)
+        guard active, let knuckle = hand.joints[.indexMCP] else {
+            releaseMouse()
+            pinchHeld = false
+            pinchFrames = 0
+            openFrames = 0
             cursor = nil
+            filterX.reset()
+            filterY.reset()
             return false
         }
-        if pointing { lastPointTime = now }
+        if pointing && !pinchHeld { lastPointTime = now }
 
         // The middle 80% of the camera view covers the whole screen (mirrored, like a selfie).
         // Bigger area = calmer cursor. Try 0.05 / 0.9 for even calmer.
@@ -247,29 +338,42 @@ final class GestureEngine: ObservableObject {
         let ny = min(max((knuckle.y - 0.1) / 0.8, 0), 1)
         let target = CGPoint(x: screen.minX + nx * screen.width, y: screen.minY + ny * screen.height)
 
-        let smoothed: CGPoint
-        if let c = cursor {
-            // Small, slow movements get heavy smoothing (precise aiming).
-            // Big, fast movements get light smoothing (no lag crossing the screen).
-            let gap = dist(target, c)
-            let follow = min(max(gap / 400, 0.08), 0.5)
-            smoothed = CGPoint(x: c.x + (target.x - c.x) * follow, y: c.y + (target.y - c.y) * follow)
-        } else {
-            smoothed = target
-        }
-        cursor = smoothed
+        // One Euro filter on each axis, using real timestamps so it still works
+        // when the camera drops to a lower frame rate
+        let t = now.timeIntervalSinceReferenceDate
+        let smoothed = CGPoint(x: filterX.filter(Double(target.x), at: t),
+                               y: filterY.filter(Double(target.y), at: t))
 
-        if clicking && !mouseDown {
-            mouseButton(down: true, at: smoothed)
-            mouseDown = true
-            status = "Click"
+        var out = smoothed
+        if pinchHeld {
+            if !mouseDown {
+                // Press exactly where the cursor was before the fingers started closing
+                let p = cursor ?? smoothed
+                mouseButton(down: true, at: p)
+                mouseDown = true
+                pressPoint = p
+                dragging = false
+                status = "Click"
+            }
+            // Stay put for a click; only start dragging after a clear move
+            if !dragging, let pp = pressPoint, dist(smoothed, pp) > 25 {
+                dragging = true
+                status = "Drag"
+            }
+            out = dragging ? smoothed : (pressPoint ?? smoothed)
+        } else {
+            releaseMouse()
+            // Fingers closing toward a pinch: hold the cursor still so the click lands on target
+            if let r = ratio, r < 0.6, let c = cursor { out = c }
+            if pointing { status = "Mouse" }
         }
+        cursor = out
+
         // Ignore tiny jitter under 3 pixels
-        if lastPosted == nil || dist(smoothed, lastPosted!) > 3 {
-            moveMouse(to: smoothed, dragging: mouseDown)
-            lastPosted = smoothed
+        if lastPosted == nil || dist(out, lastPosted!) > 3 {
+            moveMouse(to: out, dragging: mouseDown)
+            lastPosted = out
         }
-        if pointing { status = "Mouse" }
         return true
     }
 
@@ -277,6 +381,8 @@ final class GestureEngine: ObservableObject {
         guard mouseDown else { return }
         mouseButton(down: false, at: cursor ?? lastPosted ?? .zero)
         mouseDown = false
+        pressPoint = nil
+        dragging = false
     }
 
     // MARK: - Pinch: volume and brightness
