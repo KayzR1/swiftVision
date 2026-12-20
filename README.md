@@ -71,6 +71,7 @@ Hold your hand about an arm's length from the camera. A pose has to be steady fo
 | Pinch and move | Drag |
 | Two fingers up, move hand up or down | Scroll. Flick and drop your fingers to let it glide. |
 | Pinch (without pointing first), move up or down | Volume |
+| Pinch (without pointing first), move left or right | Scrub through the song: 10 seconds per step in Spotify or Music, arrow keys in other players like YouTube |
 
 ### Left hand
 
@@ -89,7 +90,6 @@ Hold your hand about an arm's length from the camera. A pose has to be steady fo
 | Two fingers, swipe left or right | App switcher. Keep swiping to move through apps, lower your hand to pick one, or make a fist to cancel. |
 | Three fingers, swipe left or right | Previous or next song |
 | Fist, hold still | Play or pause |
-| Fist, twist like a knob | Left or right arrow key (skip back or forward in most players) |
 | Thumbs up or down | Unmute or mute |
 | Open palm held still for 2 seconds | Pause or resume all gestures. Useful on video calls. |
 
