@@ -28,8 +28,19 @@ func classify(_ j: [Joint: CGPoint]) -> String {
     let ring = up(.ringTip, .ringPIP)
     let pinky = up(.littleTip, .littlePIP)
 
-    // Thumb sticking out, away from the index knuckle
-    let thumbOut = dist(thumbTip, indexMCP) / size > 0.65
+    // Thumb sticking out. Two checks:
+    // 1. Extended: the tip is farther from the pinky knuckle than the thumb's middle joint is.
+    //    A thumb folded across the palm (as in "four" or a fist) points toward the pinky, so this fails.
+    // 2. Away from the hand: the tip is clear of the index knuckle.
+    // The old single check (distance > 0.65) missed open palms when the thumb was relaxed
+    // or angled toward the camera, so they showed as "four".
+    let thumbOut: Bool
+    if let thumbIP = j[.thumbIP], let littleMCP = j[.littleMCP] {
+        let extended = dist(thumbTip, littleMCP) > dist(thumbIP, littleMCP) * 1.05
+        thumbOut = extended && dist(thumbTip, indexMCP) / size > 0.45
+    } else {
+        thumbOut = dist(thumbTip, indexMCP) / size > 0.65
+    }
 
     switch (index, middle, ring, pinky) {
     case (true, true, true, true):
@@ -118,12 +129,13 @@ final class GestureEngine: ObservableObject {
     private var holdAnchor: [String: CGPoint] = [:]
     private var holdFired: [String: Bool] = [:]
 
-    // Twisting a fist like a knob
-    private var knobAngle: [String: CGFloat] = [:]
-    private var knobUsed: [String: Bool] = [:]
-
     // Volume (right pinch) and brightness (left pinch)
     private var pinchY0: CGFloat?
+    private var pinchX0: CGFloat?
+    private var pinchAxis: String?        // "volume" (up/down) or "seek" (left/right), locked per pinch
+    private var seekSteps = 0
+    private var seekApp: String?          // Spotify/Music if one was playing when the pinch started
+    private let seekStep = 10             // seconds per step in Spotify / Music
     private var pinchBase = 0
     private var lastVolume = 0
     private var brightY0: CGFloat?
@@ -201,6 +213,8 @@ final class GestureEngine: ObservableObject {
         openFrames = 0
         cursor = nil
         pinchY0 = nil
+        pinchX0 = nil
+        pinchAxis = nil
         brightY0 = nil
         zoomBase = nil
         stopScroll()
@@ -233,7 +247,6 @@ final class GestureEngine: ObservableObject {
         for side in ["Left", "Right"] where handBySide[side] == nil {
             holdPose[side] = nil
             history[side] = nil
-            knobAngle[side] = nil
             if side == "Right" { endScroll(fling: true) }   // flicked out of frame: let it glide
         }
 
@@ -274,11 +287,13 @@ final class GestureEngine: ObservableObject {
             }
             if bothPinch {
                 pinchY0 = nil
+                pinchX0 = nil
+                pinchAxis = nil
                 brightY0 = nil
             } else {
                 handlePinch(hand, side: side, pose: pose)
             }
-            handleFist(hand, side: side, pose: pose, now: now)
+            handleFist(side: side, pose: pose, now: now)
             handleThumbs(side: side, pose: pose, now: now)
             if side == "Left" && !bothL { handleDesktops(hand, side: side, pose: pose, now: now) }
             if side == "Right" { handleScroll(hand, pose: pose) }
@@ -302,7 +317,6 @@ final class GestureEngine: ObservableObject {
                 cmdHeld = false
                 for (side, pose) in current where pose == "fist" {
                     holdFired[side] = true   // don't also play/pause with this fist
-                    knobUsed[side] = true
                 }
                 status = "App switch cancelled"
             } else if !current.values.contains("two") || now.timeIntervalSince(lastAppSwipe) > 5.0 {
@@ -440,27 +454,79 @@ final class GestureEngine: ObservableObject {
         dragging = false
     }
 
-    // MARK: - Pinch: volume and brightness
+    // MARK: - Pinch: volume, song scrubbing, brightness
+    //
+    // Right hand: pinch, then move up/down for volume or left/right to scrub through the song.
+    // The first clear movement picks the direction, and it stays locked until you let go,
+    // so changing volume never skips the song by accident.
 
     private func handlePinch(_ hand: HandInfo, side: String, pose: String) {
         guard pose == "pinch",
               let thumb = hand.joints[.thumbTip], let index = hand.joints[.indexTip] else {
-            if side == "Right" { pinchY0 = nil } else { brightY0 = nil }
+            if side == "Right" {
+                pinchY0 = nil
+                pinchX0 = nil
+                pinchAxis = nil
+                seekApp = nil
+            } else {
+                brightY0 = nil
+            }
             return
         }
         let y = (thumb.y + index.y) / 2   // smaller y = higher
+        let x = (thumb.x + index.x) / 2
 
         if side == "Right" {
             if pinchY0 == nil {
                 pinchY0 = y
+                pinchX0 = x
+                pinchAxis = nil
+                seekSteps = 0
                 pinchBase = getVolume()
                 lastVolume = pinchBase
+                // Check in the background whether Spotify or Music is playing
+                DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                    let app = playingMusicApp()
+                    DispatchQueue.main.async {
+                        if self?.pinchY0 != nil { self?.seekApp = app }
+                    }
+                }
             }
-            let volume = max(0, min(100, pinchBase + Int((pinchY0! - y) * 200)))
-            if abs(volume - lastVolume) >= 2 {
-                setVolume(volume)
-                lastVolume = volume
-                status = "Volume \(volume)"
+            guard let y0 = pinchY0, let x0 = pinchX0 else { return }
+            let dy = y0 - y   // positive = hand moved up
+            let dx = x0 - x   // positive = hand moved to YOUR right (the camera image is not mirrored)
+
+            if pinchAxis == nil, max(abs(dx), abs(dy)) > 0.04 {
+                pinchAxis = abs(dx) > abs(dy) ? "seek" : "volume"
+            }
+
+            if pinchAxis == "volume" {
+                let volume = max(0, min(100, pinchBase + Int(dy * 200)))
+                if abs(volume - lastVolume) >= 2 {
+                    setVolume(volume)
+                    lastVolume = volume
+                    status = "Volume \(volume)"
+                }
+            } else if pinchAxis == "seek" {
+                // One step per 6% of the camera width.
+                //   Spotify or Music playing: 10 s per step (works with the player in the background)
+                //   Anything else (YouTube, QuickTime...): left/right arrow key to the app in front
+                let target = Int(dx / 0.06)
+                while seekSteps != target {
+                    let forward = target > seekSteps
+                    seekSteps += forward ? 1 : -1
+                    if let app = seekApp {
+                        seekMusic(app, by: forward ? seekStep : -seekStep)
+                    } else {
+                        tap(forward ? KEY_RIGHT : KEY_LEFT)
+                    }
+                }
+                if seekApp != nil {
+                    let total = seekSteps * seekStep
+                    status = total >= 0 ? "Song +\(total)s" : "Song \(total)s"
+                } else {
+                    status = seekSteps >= 0 ? "Forward \(seekSteps)" : "Back \(-seekSteps)"
+                }
             }
         } else {
             if brightY0 == nil {
@@ -495,37 +561,13 @@ final class GestureEngine: ObservableObject {
         }
     }
 
-    // MARK: - Fist: hold for play/pause, twist like a knob to skip
+    // MARK: - Fist: hold still for play/pause
 
-    private func handleFist(_ hand: HandInfo, side: String, pose: String, now: Date) {
-        guard pose == "fist", now > quietUntil,
-              let wrist = hand.joints[.wrist], let knuckle = hand.joints[.middleMCP] else {
-            knobAngle[side] = nil
-            knobUsed[side] = false
-            return
-        }
-
-        let angle = atan2(knuckle.y - wrist.y, knuckle.x - wrist.x)
-        if let start = knobAngle[side] {
-            var turn = angle - start
-            if turn > .pi { turn -= 2 * .pi }
-            if turn < -.pi { turn += 2 * .pi }
-            if abs(turn) > 0.35 {   // about 20 degrees; swap LEFT/RIGHT if it feels backwards
-                tap(turn > 0 ? KEY_RIGHT : KEY_LEFT)
-                knobAngle[side] = angle
-                knobUsed[side] = true
-                status = turn > 0 ? "Forward" : "Back"
-            }
-        } else {
-            knobAngle[side] = angle
-        }
-
-        // A still, untwisted fist toggles play/pause
-        if knobUsed[side] != true, heldStill(side, for: 0.6, now: now) {
-            mediaKey(NX_PLAY)
-            holdFired[side] = true
-            status = "Play / pause"
-        }
+    private func handleFist(side: String, pose: String, now: Date) {
+        guard pose == "fist", now > quietUntil, heldStill(side, for: 0.6, now: now) else { return }
+        mediaKey(NX_PLAY)
+        holdFired[side] = true
+        status = "Play / pause"
     }
 
     // MARK: - Thumbs: mute / unmute

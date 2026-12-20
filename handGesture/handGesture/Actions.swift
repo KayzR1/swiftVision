@@ -160,3 +160,25 @@ func pauseMusicIfPlaying() -> String? {
 func resumeMusic(_ name: String) {
     runAppleScript("tell application \"\(name)\" to play", wait: false)
 }
+
+/// The music app (Spotify or Music) that's playing right now, or nil.
+/// Runs AppleScript, so call it off the main thread.
+func playingMusicApp() -> String? {
+    for (bundleID, name) in musicApps
+    where !NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).isEmpty {
+        let state = runAppleScript("tell application \"\(name)\" to return player state as string")
+        if state == "playing" { return name }
+    }
+    return nil
+}
+
+/// Jump forward (positive) or back (negative) in the current song. Doesn't wait.
+func seekMusic(_ app: String, by seconds: Int) {
+    runAppleScript("""
+        tell application "\(app)"
+            set p to (player position) + (\(seconds))
+            if p < 0 then set p to 0
+            set player position to p
+        end tell
+        """, wait: false)
+}
