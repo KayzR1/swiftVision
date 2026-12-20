@@ -27,6 +27,7 @@ final class Camera: NSObject, ObservableObject {
     @Published var hasEnrollment = false
 
     let engine = GestureEngine()
+    let deskKeyboard = DeskKeyboard()
     private let faceLock = FaceLock()
     private let head = HeadTracker()
     private let hud = HUD()
@@ -40,6 +41,7 @@ final class Camera: NSObject, ObservableObject {
     private var screenLocked = false
     private var displayAsleep = false
     private var batteryPaused = false
+    private var deskKeyboardOn = false   // typing on the desk: hand gestures step aside
     private var observers: [NSObjectProtocol] = []
     private var powerTimer: Timer?
 
@@ -78,6 +80,12 @@ final class Camera: NSObject, ObservableObject {
             .sink { [weak self] text in self?.hud.show(text) }
             .store(in: &cancellables)
 
+        // While you type on the desk, hand gestures would fire by accident, so pause them
+        deskKeyboard.onToggle = { [weak self] on in
+            self?.deskKeyboardOn = on
+            self?.updateRunning()
+        }
+
         watchSystemEvents()
         checkPower()
         updateRunning()
@@ -104,6 +112,8 @@ final class Camera: NSObject, ObservableObject {
             reason = "Paused: display asleep"
         } else if batteryPaused {
             reason = "Paused: on battery power"
+        } else if deskKeyboardOn {
+            reason = "Paused: desk keyboard is on"
         } else {
             reason = nil
         }

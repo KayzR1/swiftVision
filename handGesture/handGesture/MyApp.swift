@@ -88,6 +88,10 @@ struct MenuPanel: View {
 
             Divider()
 
+            DeskKeyboardControls(keyboard: camera.deskKeyboard)
+
+            Divider()
+
             Text("Battery").font(.headline)
             Toggle("Pause gestures on battery power", isOn: $pauseOnBattery)
                 .onChange(of: pauseOnBattery) { _, _ in camera.checkPower() }
@@ -113,5 +117,31 @@ struct MenuPanel: View {
         .padding()
         .onAppear { camera.previewVisible = true }
         .onDisappear { camera.previewVisible = false }
+    }
+}
+
+struct DeskKeyboardControls: View {
+    @ObservedObject var keyboard: DeskKeyboard
+
+    var body: some View {
+        Text("Desk Keyboard").font(.headline)
+        Toggle("Type on my desk (iPhone Desk View)", isOn: Binding(
+            get: { keyboard.isOn },
+            set: { keyboard.setOn($0) }
+        ))
+        if keyboard.isOn {
+            if !keyboard.status.isEmpty {
+                Text(keyboard.status)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            HStack {
+                Button("Recalibrate") { keyboard.recalibrate() }
+                Button("Set Up Desk View") { keyboard.openDeskViewSetup() }
+            }
+        }
+        Text("Rest both hands on the home row to start. Tap a finger to type, tap a thumb for space. Hand gestures pause while it's on.")
+            .font(.caption)
+            .foregroundStyle(.secondary)
     }
 }

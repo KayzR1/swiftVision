@@ -108,6 +108,19 @@ Hold your hand about an arm's length from the camera. A pose has to be steady fo
 | Pause music when I look away | Pauses Spotify or Music after 2 seconds of looking away, and resumes when you look back |
 | Lock my Mac when I walk away | Locks the screen after 15 seconds without a face in view |
 
+### Desk keyboard (iPhone Desk View)
+
+Type on a plain desk with no keyboard, and show it on screen as you go. This uses Desk View, the Continuity Camera feature where your iPhone's ultra wide camera looks down at your desk.
+
+1. Mount your iPhone on top of your Mac's screen and connect it with Continuity Camera. Click **Set Up Desk View** in the menu panel once so macOS turns on the desk camera.
+2. Turn on **Type on my desk (iPhone Desk View)**. A keyboard appears at the bottom of your screen, and hand gestures pause while it's on.
+3. Rest both hands on the desk as if on the home row and hold still for a moment. Your left index finger becomes F and your right index finger becomes J, and the QWERTY layout is laid out around them.
+4. Tap a finger down and back up to type the key under it. Tap a thumb for space. The row above the numbers has backspace, and the home row ends in return. ⇧ capitalizes the next letter.
+
+The on-screen keyboard lights up each key you press and shows your fingertips, so anyone watching your screen share or recording can see you type. If the keys stop lining up with your fingers, click **Recalibrate**.
+
+The camera sees no depth, so it spots a tap from the fingertip moving and coming back. Clear, deliberate taps work best. Fast touch typing won't keep up. The thresholds are at the top of `DeskKeyboard.swift`.
+
 A small label at the top of the screen shows each gesture as it happens, like "Volume 40" or "Desktop 2." You can turn it off in the menu panel.
 
 ## Battery
@@ -133,6 +146,8 @@ handGesture/handGesture/
   FaceLock.swift      face enrollment and matching (SFace via Core ML)
   HeadTracker.swift   head tilt scroll, look-away pause, walk-away lock
   HUD.swift           on-screen gesture label
+  DeskKeyboard.swift  desk typing with the iPhone Desk View camera
+  KeyboardOverlay.swift  on-screen keyboard that shows your desk typing
 convert_sface.py      one-time SFace ONNX to Core ML conversion
 ```
 
